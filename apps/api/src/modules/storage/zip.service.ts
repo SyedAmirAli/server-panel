@@ -115,11 +115,29 @@ export class ZipService implements OnModuleDestroy {
         return { keys, totalBytes };
     }
 
+    /** Pre-flight for a selection: files as-is, folders (keys ending in `/`) expanded recursively. */
+    private async enumerateSelection(bucket: Bucket, selection: string[]): Promise<{ keys: { key: string; size: number }[]; totalBytes: number }> {
+        const seen = new Map<string, number>();
+        for (const raw of selection) {
+            if (raw.endsWith("/")) {
+                const { keys } = await this.enumerate(bucket, raw);
+                for (const k of keys) seen.set(k.key, k.size);
+            } else {
+                const head = await this.s3.headObject(bucket, raw);
+                if (head) seen.set(raw, head.size);
+            }
+        }
+        const keys = [...seen].map(([key, size]) => ({ key, size }));
+        return { keys, totalBytes: keys.reduce((n, k) => n + k.size, 0) };
+    }
+
     /** Create + start a background ZIP job. Returns the initial job view. */
-    async createJob(bucket: Bucket, rawPrefix?: string): Promise<ZipJobView> {
+    async createJob(bucket: Bucket, rawPrefix?: string, selection?: string[]): Promise<ZipJobView> {
         const prefix = rawPrefix ? normalizePrefix(rawPrefix) : "";
         const listPrefix = prefix ? `${prefix}/` : "";
-        const { keys, totalBytes } = await this.enumerate(bucket, listPrefix);
+        const { keys, totalBytes } = selection?.length
+            ? await this.enumerateSelection(bucket, selection)
+            : await this.enumerate(bucket, listPrefix);
 
         if (keys.length === 0) throw new BadRequestException("Nothing to archive: no objects under this path");
         if (totalBytes > this.maxBytes) {
@@ -131,7 +149,8 @@ export class ZipService implements OnModuleDestroy {
         await mkdir(this.tmpDir, { recursive: true });
         const id = randomUUID();
         const filePath = join(this.tmpDir, `${id}.zip`);
-        const label = prefix ? prefix.replace(/\//g, "-") : bucket.bucketName;
+        const base = prefix ? prefix.replace(/\//g, "-") : bucket.bucketName;
+        const label = selection?.length ? `${base}-selection` : base;
         const downloadName = `${bucket.publicId}-${label}.zip`;
 
         const job: ZipJob = {

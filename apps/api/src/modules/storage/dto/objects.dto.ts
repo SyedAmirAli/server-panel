@@ -1,5 +1,5 @@
 import { ApiPropertyOptional } from "@nestjs/swagger";
-import { ArrayMaxSize, ArrayNotEmpty, IsArray, IsInt, IsOptional, IsString, Max, Min } from "class-validator";
+import { ArrayMaxSize, ArrayNotEmpty, IsArray, IsInt, IsOptional, IsString, Max, MaxLength, Min } from "class-validator";
 import { Transform } from "class-transformer";
 
 /** Query for listing/browsing objects (admin live browse + public list). */
@@ -39,7 +39,11 @@ export class DeleteObjectsDto {
     @IsString()
     bucketId?: string;
 
-    @ApiPropertyOptional({ type: [String], example: ["documents/a.png", "documents/b.png"] })
+    @ApiPropertyOptional({
+        type: [String],
+        example: ["documents/a.png", "documents/old/"],
+        description: "Object keys. A key ending in `/` is a folder: everything under it is deleted.",
+    })
     @IsArray()
     @ArrayNotEmpty()
     @ArrayMaxSize(1000)
@@ -136,8 +140,50 @@ export class CreateFileDto {
 }
 
 export class CreateZipDto {
-    @ApiPropertyOptional({ example: "documents/students", description: "Folder prefix to zip. Omit/empty = whole bucket." })
+    @ApiPropertyOptional({
+        example: "documents/students",
+        description: "Folder prefix to zip. Omit/empty = whole bucket. With `keys`, paths inside the ZIP are relative to it.",
+    })
     @IsOptional()
     @IsString()
     prefix?: string;
+
+    @ApiPropertyOptional({
+        type: [String],
+        example: ["documents/a.png", "documents/old/"],
+        description: "Zip only these files/folders (keys ending in `/` are folders) instead of the whole prefix.",
+    })
+    @IsOptional()
+    @IsArray()
+    @ArrayMaxSize(1000)
+    @IsString({ each: true })
+    keys?: string[];
+}
+
+export class MoveObjectsDto {
+    @ApiPropertyOptional({
+        type: [String],
+        example: ["documents/a.png", "documents/old/"],
+        description: "Files and folders to move. A key ending in `/` is a folder (moved with its contents).",
+    })
+    @IsArray()
+    @ArrayNotEmpty()
+    @ArrayMaxSize(1000)
+    @IsString({ each: true })
+    keys: string[];
+
+    @ApiPropertyOptional({ example: "archive/2026", description: "Destination folder from the bucket root; empty = root." })
+    @IsString()
+    destPrefix: string;
+}
+
+export class RenameObjectDto {
+    @ApiPropertyOptional({ example: "documents/a.png", description: "File key, or folder key ending in `/`." })
+    @IsString()
+    key: string;
+
+    @ApiPropertyOptional({ example: "Final Report.png", description: "New name (with extension), used verbatim." })
+    @IsString()
+    @MaxLength(255)
+    newName: string;
 }

@@ -15,12 +15,14 @@ interface ZipProgressModalProps {
     bucketPublicId: string;
     /** Folder prefix to zip; empty/undefined = whole bucket. */
     prefix?: string;
+    /** Zip only these files/folders (folder keys end in "/"); paths in the archive are relative to `prefix`. */
+    keys?: string[];
     title: string;
     onClose: () => void;
 }
 
 /** Starts a ZIP job, streams live progress over SSE, allows cancel + download. */
-export function ZipProgressModal({ isOpen, bucketPublicId, prefix, title, onClose }: ZipProgressModalProps) {
+export function ZipProgressModal({ isOpen, bucketPublicId, prefix, keys, title, onClose }: ZipProgressModalProps) {
     const [job, setJob] = useState<ZipJobView | null>(null);
     const [starting, setStarting] = useState(false);
     const esRef = useRef<EventSource | null>(null);
@@ -37,7 +39,7 @@ export function ZipProgressModal({ isOpen, bucketPublicId, prefix, title, onClos
             try {
                 const created = await api<ZipJobView>(`/admin/storage/buckets/${bucketPublicId}/zip`, {
                     method: "POST",
-                    body: { prefix: prefix || undefined },
+                    body: { prefix: prefix || undefined, keys: keys?.length ? keys : undefined },
                 });
                 if (cancelled) return;
                 setJob(created);

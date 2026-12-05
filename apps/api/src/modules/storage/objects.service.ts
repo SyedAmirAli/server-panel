@@ -13,7 +13,16 @@ import { PrismaService } from "@/prisma/prisma.service";
 import PrismaQueryBuilder, { BasicQueryParams } from "@/common/prisma-query-builder.service";
 import { S3ClientService } from "@/modules/storage/s3-client.service";
 import { BucketsService } from "@/modules/storage/buckets.service";
-import { buildKey, candidateName, findLockingPrefix, normalizeKeyPath, normalizePrefix, slugifyFilename } from "@/modules/storage/storage-path.util";
+import {
+    buildKey,
+    candidateName,
+    findLockingPrefix,
+    normalizeKeyPath,
+    normalizePrefix,
+    sanitizeFileName,
+    slugifyFilename,
+    splitFileName,
+} from "@/modules/storage/storage-path.util";
 
 export interface UploadFile {
     originalname: string;
@@ -26,6 +35,11 @@ export interface UploadOptions {
     prefix?: string;
     /** Exact object key for a raw/folder upload (verbatim, overwrites). Overrides prefix. */
     keyPath?: string;
+    /**
+     * Exact file name (with extension) to store under `prefix`, kept verbatim — no slugify.
+     * WebP conversion still swaps the extension; a taken name gets a `-1`, `-2` … suffix.
+     */
+    fileName?: string;
     private?: string | boolean;
     expiresIn?: number;
     convertToWebp?: boolean;
@@ -76,6 +90,24 @@ export interface UploadActor {
 
 const DEFAULT_PRESIGN_TTL = 3600;
 const MAX_UNIQUE_ATTEMPTS = 1000;
+/** Upper bound on objects touched by one move/rename/delete request. */
+const MAX_BULK_OBJECTS = 10_000;
+const TRANSFER_CONCURRENCY = 8;
+
+/** Run `worker` over `items` with at most `limit` in flight. */
+async function runPool<T>(items: T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
+    let next = 0;
+    const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+        while (next < items.length) {
+            const item = items[next++];
+            await worker(item);
+        }
+    });
+    await Promise.all(runners);
+}
+
+const parentOf = (key: string): string => (key.includes("/") ? key.slice(0, key.lastIndexOf("/")) : "");
+const lastSegment = (key: string): string => key.split("/").pop() ?? key;
 
 @Injectable()
 export class ObjectsService {
@@ -196,7 +228,12 @@ export class ObjectsService {
             const processed = await this.processImage(file, opts);
             // 2. Slugify + build key (webp conversion overrides the extension).
             const prefix = normalizePrefix(opts.prefix);
-            const { base, ext: originalExt } = slugifyFilename(file.originalname);
+            const customName = opts.fileName ? sanitizeFileName(opts.fileName) : "";
+            const custom = customName ? splitFileName(customName) : null;
+            const { base, ext: originalExt } = custom
+                ? // A custom name typed without an extension keeps the uploaded file's one.
+                  { base: custom.base, ext: custom.ext || splitFileName(file.originalname).ext.toLowerCase() }
+                : slugifyFilename(file.originalname);
             const ext = processed.ext ?? originalExt;
             // 3. Unique-name resolution against the live bucket.
             key = await this.resolveUniqueKey(bucket, prefix, base, ext);
@@ -371,19 +408,154 @@ export class ObjectsService {
             .then((result) => ({ ...result, data: result.data.map((row) => this.toView(row as StorageObject)) }));
     }
 
-    async deleteObjects(bucket: Bucket, keys: string[]): Promise<{ deleted: number }> {
-        const lockedPrefixes = (bucket.lockedPrefixes as string[]) ?? [];
-        if (lockedPrefixes.length > 0) {
-            for (const key of keys) {
-                const locking = findLockingPrefix(key, lockedPrefixes);
-                if (locking) {
-                    throw new ForbiddenException(`"${key}" is under locked folder "${locking}" — unlock it first`);
-                }
+    /**
+     * Expand a selection into concrete object keys: a key ending in `/` is a folder and
+     * stands for every object under it (its placeholder included); other keys are files.
+     */
+    private async expandKeys(bucket: Bucket, keys: string[]): Promise<string[]> {
+        const out = new Set<string>();
+        for (const raw of keys) {
+            if (raw.endsWith("/")) {
+                const folder = normalizeKeyPath(raw);
+                if (!folder) throw new BadRequestException("Refusing to expand the bucket root");
+                for (const o of await this.s3.listAllObjects(bucket, `${folder}/`, MAX_BULK_OBJECTS)) out.add(o.Key as string);
+            } else {
+                out.add(raw);
+            }
+            if (out.size > MAX_BULK_OBJECTS) {
+                throw new BadRequestException(`Selection is too large (more than ${MAX_BULK_OBJECTS} objects)`);
             }
         }
-        await this.s3.deleteObjects(bucket, keys);
-        await this.prisma.storageObject.deleteMany({ where: { bucketId: bucket.id, key: { in: keys } } });
-        return { deleted: keys.length };
+        return [...out];
+    }
+
+    private assertUnlocked(bucket: Bucket, keys: string[]): void {
+        const lockedPrefixes = (bucket.lockedPrefixes as string[]) ?? [];
+        if (lockedPrefixes.length === 0) return;
+        for (const key of keys) {
+            const locking = findLockingPrefix(key, lockedPrefixes);
+            if (locking) {
+                throw new ForbiddenException(`"${key}" is under locked folder "${locking}" — unlock it first`);
+            }
+        }
+    }
+
+    /**
+     * Delete objects. With `recursive` (admin only), a key ending in `/` deletes everything
+     * under that folder; otherwise every key is taken literally.
+     */
+    async deleteObjects(bucket: Bucket, keys: string[], opts: { recursive?: boolean } = {}): Promise<{ deleted: number }> {
+        this.assertUnlocked(bucket, keys);
+        const expanded = opts.recursive ? await this.expandKeys(bucket, keys) : [...new Set(keys)];
+        this.assertUnlocked(bucket, expanded);
+        await this.s3.deleteObjects(bucket, expanded);
+        for (let i = 0; i < expanded.length; i += 1000) {
+            await this.prisma.storageObject.deleteMany({
+                where: { bucketId: bucket.id, key: { in: expanded.slice(i, i + 1000) } },
+            });
+        }
+        return { deleted: expanded.length };
+    }
+
+    /**
+     * Copy each `from` → `to` server-side, then delete the sources and re-point any tracked
+     * DB rows. Sources are only deleted after every copy succeeded, so a failure part-way
+     * leaves the originals intact (plus some copies) rather than losing data.
+     */
+    private async transfer(bucket: Bucket, pairs: { from: string; to: string }[]): Promise<void> {
+        if (pairs.length === 0) return;
+        await runPool(pairs, TRANSFER_CONCURRENCY, ({ from, to }) => this.s3.copyObject(bucket, from, to));
+        await this.s3.deleteObjects(bucket, pairs.map((p) => p.from));
+        // Drop rows already sitting at a destination (an overwritten file), then re-point the moved ones.
+        await this.prisma.storageObject.deleteMany({ where: { bucketId: bucket.id, key: { in: pairs.map((p) => p.to) } } });
+        for (const { from, to } of pairs) {
+            await this.prisma.storageObject.updateMany({
+                where: { bucketId: bucket.id, key: from },
+                data: { key: to, prefix: parentOf(to) || null },
+            });
+        }
+    }
+
+    /** A free key in `dir` for `name`, taking `-1`, `-2` … suffixes when it is taken. */
+    private async freeKey(bucket: Bucket, dir: string, name: string, taken: Set<string>): Promise<string> {
+        const { base, ext } = splitFileName(name);
+        for (let n = 0; n < MAX_UNIQUE_ATTEMPTS; n++) {
+            const key = buildKey(dir, candidateName(base, ext, n));
+            if (taken.has(key)) continue;
+            if (!(await this.s3.objectExists(bucket, key))) return key;
+        }
+        throw new BadRequestException(`Could not find a free name for "${name}" in "${dir || "root"}"`);
+    }
+
+    /** Plan the pairs for moving one folder (`a/b/`) to `newFolder` (`x/b`). */
+    private async folderPairs(bucket: Bucket, folder: string, newFolder: string): Promise<{ from: string; to: string }[]> {
+        if (newFolder === folder) return [];
+        if (newFolder.startsWith(`${folder}/`)) {
+            throw new BadRequestException(`Cannot move "${folder}" into itself`);
+        }
+        const existing = await this.s3.listAllObjects(bucket, `${newFolder}/`, 1);
+        if (existing.length > 0) {
+            throw new BadRequestException(`A folder named "${newFolder}" already exists`);
+        }
+        const objects = await this.s3.listAllObjects(bucket, `${folder}/`, MAX_BULK_OBJECTS);
+        return objects.map((o) => {
+            const key = o.Key as string;
+            return { from: key, to: `${newFolder}/${key.slice(folder.length + 1)}` };
+        });
+    }
+
+    /**
+     * Move files and/or folders (keys ending in `/`) into `destPrefix` (root-relative,
+     * "" = bucket root). Names are kept; a file whose name is taken at the destination
+     * gets a numeric suffix, while a folder clash is refused rather than merged.
+     */
+    async moveObjects(bucket: Bucket, keys: string[], destPrefix: string): Promise<{ moved: number; items: { from: string; to: string }[] }> {
+        const dest = normalizePrefix(destPrefix);
+        this.assertUnlocked(bucket, keys);
+
+        const pairs: { from: string; to: string }[] = [];
+        const taken = new Set<string>();
+        for (const raw of keys) {
+            if (raw.endsWith("/")) {
+                const folder = normalizeKeyPath(raw);
+                if (!folder) throw new BadRequestException("Cannot move the bucket root");
+                pairs.push(...(await this.folderPairs(bucket, folder, buildKey(dest, lastSegment(folder)))));
+            } else {
+                if (parentOf(raw) === dest) continue; // already there
+                const to = await this.freeKey(bucket, dest, lastSegment(raw), taken);
+                taken.add(to);
+                pairs.push({ from: raw, to });
+            }
+            if (pairs.length > MAX_BULK_OBJECTS) {
+                throw new BadRequestException(`Selection is too large (more than ${MAX_BULK_OBJECTS} objects)`);
+            }
+        }
+        this.assertUnlocked(bucket, pairs.map((p) => p.from));
+        await this.transfer(bucket, pairs);
+        return { moved: pairs.length, items: pairs.slice(0, 100) };
+    }
+
+    /** Rename a file, or a folder (key ending in `/`), in place. The new name is used verbatim. */
+    async renameObject(bucket: Bucket, key: string, newName: string): Promise<{ key: string }> {
+        const name = sanitizeFileName(newName);
+        if (!name) throw new BadRequestException("A new name is required");
+        this.assertUnlocked(bucket, [key]);
+
+        if (key.endsWith("/")) {
+            const folder = normalizeKeyPath(key);
+            if (!folder) throw new BadRequestException("Cannot rename the bucket root");
+            const newFolder = buildKey(parentOf(folder), name);
+            await this.transfer(bucket, await this.folderPairs(bucket, folder, newFolder));
+            return { key: `${newFolder}/` };
+        }
+
+        const to = buildKey(parentOf(key), name);
+        if (to === key) return { key };
+        if (await this.s3.objectExists(bucket, to)) {
+            throw new BadRequestException(`"${name}" already exists in this folder`);
+        }
+        await this.transfer(bucket, [{ from: key, to }]);
+        return { key: to };
     }
 
     async copyObject(

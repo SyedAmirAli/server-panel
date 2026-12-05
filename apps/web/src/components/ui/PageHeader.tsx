@@ -1,5 +1,6 @@
 import { ChevronLeft, ChevronRight, RefreshCw } from 'lucide-react';
 import type { ReactNode } from 'react';
+import { useNavigate } from 'react-router-dom';
 
 interface BreadcrumbItem {
   label: string;
@@ -30,6 +31,9 @@ export function PageHeader({
   actions,
 }: PageHeaderProps) {
   const desc = description ?? subtitle;
+  const navigate = useNavigate();
+  // React Router stores the position in the session history as `idx`; 0 = nothing to go back to.
+  const historyIdx = (window.history.state as { idx?: number } | null)?.idx ?? 0;
   return (
     <div className="mb-6">
       {breadcrumb && breadcrumb.length > 0 && (
@@ -51,8 +55,11 @@ export function PageHeader({
             <>
               <button
                 type="button"
-                className="flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 hover:bg-gray-100 hover:text-gray-600"
+                onClick={() => navigate(-1)}
+                disabled={historyIdx === 0}
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 hover:bg-gray-100 hover:text-gray-600 disabled:opacity-40 disabled:hover:bg-transparent"
                 aria-label="Back"
+                title="Back"
               >
                 <ChevronLeft size={16} />
               </button>
@@ -69,8 +76,10 @@ export function PageHeader({
               )}
               <button
                 type="button"
+                onClick={() => navigate(1)}
                 className="flex h-8 w-8 items-center justify-center rounded-lg text-gray-400 hover:bg-gray-100 hover:text-gray-600"
                 aria-label="Forward"
+                title="Forward"
               >
                 <ChevronRight size={16} />
               </button>

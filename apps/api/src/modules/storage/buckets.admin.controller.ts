@@ -34,7 +34,18 @@ import { AdminSseGuard } from "@/modules/storage/admin-sse.guard";
 import { StorageAuditService, StorageAuditAction } from "@/modules/storage/storage-audit.service";
 import { CreateBucketDto } from "@/modules/storage/dto/create-bucket.dto";
 import { UpdateBucketDto } from "@/modules/storage/dto/update-bucket.dto";
-import { CopyObjectDto, CreateFileDto, CreateZipDto, DeleteObjectsDto, ListObjectsQueryDto, LockPathDto, PresignQueryDto, UnlockPathDto } from "@/modules/storage/dto/objects.dto";
+import {
+    CopyObjectDto,
+    CreateFileDto,
+    CreateZipDto,
+    DeleteObjectsDto,
+    ListObjectsQueryDto,
+    LockPathDto,
+    MoveObjectsDto,
+    PresignQueryDto,
+    RenameObjectDto,
+    UnlockPathDto,
+} from "@/modules/storage/dto/objects.dto";
 import { UploadDto } from "@/modules/storage/dto/upload.dto";
 
 @ApiTags("Storage — Admin")
@@ -195,10 +206,10 @@ export class BucketsAdminController {
     @Delete("buckets/:publicId/objects")
     @UseGuards(AdminGuard)
     @ApiParam({ name: "publicId" })
-    @ApiOperation({ summary: "Delete objects (single or bulk)" })
+    @ApiOperation({ summary: "Delete objects (single or bulk; keys ending in / delete whole folders)" })
     async deleteObjects(@Param("publicId") publicId: string, @Body() dto: DeleteObjectsDto, @NestHeaders() headers: any) {
         const bucket = await this.buckets.getActiveEntity(publicId);
-        const result = await this.objects.deleteObjects(bucket, dto.keys);
+        const result = await this.objects.deleteObjects(bucket, dto.keys, { recursive: true });
         await this.audit.record({
             action: StorageAuditAction.OBJECT_DELETE,
             actorType: "admin",
@@ -231,6 +242,42 @@ export class BucketsAdminController {
             headers,
         });
         return ApiResponse.success(result, "Object copied successfully");
+    }
+
+    @Post("buckets/:publicId/objects/move")
+    @UseGuards(AdminGuard)
+    @ApiParam({ name: "publicId" })
+    @ApiOperation({ summary: "Move files/folders into another folder" })
+    async moveObjects(@Param("publicId") publicId: string, @Body() dto: MoveObjectsDto, @NestHeaders() headers: any) {
+        const bucket = await this.buckets.getActiveEntity(publicId);
+        const result = await this.objects.moveObjects(bucket, dto.keys, dto.destPrefix);
+        await this.audit.record({
+            action: StorageAuditAction.OBJECT_MOVE,
+            actorType: "admin",
+            entityType: "StorageObject",
+            entityId: publicId,
+            metadata: { keys: dto.keys, destPrefix: dto.destPrefix, count: result.moved },
+            headers,
+        });
+        return ApiResponse.success(result, `${result.moved} object(s) moved`);
+    }
+
+    @Post("buckets/:publicId/objects/rename")
+    @UseGuards(AdminGuard)
+    @ApiParam({ name: "publicId" })
+    @ApiOperation({ summary: "Rename a file or folder in place" })
+    async renameObject(@Param("publicId") publicId: string, @Body() dto: RenameObjectDto, @NestHeaders() headers: any) {
+        const bucket = await this.buckets.getActiveEntity(publicId);
+        const result = await this.objects.renameObject(bucket, dto.key, dto.newName);
+        await this.audit.record({
+            action: StorageAuditAction.OBJECT_RENAME,
+            actorType: "admin",
+            entityType: "StorageObject",
+            entityId: publicId,
+            metadata: { from: dto.key, to: result.key },
+            headers,
+        });
+        return ApiResponse.success(result, "Renamed successfully");
     }
 
     @Post("buckets/:publicId/lock")
@@ -284,13 +331,13 @@ export class BucketsAdminController {
     @ApiOperation({ summary: "Start a ZIP job for a folder (prefix) or the whole bucket" })
     async createZip(@Param("publicId") publicId: string, @Body() dto: CreateZipDto, @NestHeaders() headers: any) {
         const bucket = await this.buckets.getActiveEntity(publicId);
-        const job = await this.zip.createJob(bucket, dto.prefix);
+        const job = await this.zip.createJob(bucket, dto.prefix, dto.keys);
         await this.audit.record({
             action: StorageAuditAction.ZIP_CREATE,
             actorType: "admin",
             entityType: "ZipJob",
             entityId: job.id,
-            metadata: { bucketId: publicId, prefix: dto.prefix ?? null, totalBytes: job.totalBytes, totalFiles: job.totalFiles },
+            metadata: { bucketId: publicId, prefix: dto.prefix ?? null, keys: dto.keys, totalBytes: job.totalBytes, totalFiles: job.totalFiles },
             headers,
         });
         return ApiResponse.success(job, "ZIP job started");

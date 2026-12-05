@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useParams, Link } from "react-router-dom";
+import { useParams, useSearchParams, Link } from "react-router-dom";
 import {
     Folder,
     FileIcon,
@@ -18,22 +18,27 @@ import {
     Lock,
     Unlock,
     Link2 as LinkIcon,
+    CheckSquare,
+    CornerLeftUp,
+    FolderInput,
+    Pencil,
+    X,
 } from "lucide-react";
-import type { BucketStats, BucketView, StorageListEntry, StorageListResult, UploadResult } from "@appszone/shared";
+import type { BucketStats, BucketView, StorageListEntry, StorageListResult } from "@appszone/shared";
 import { api } from "@/lib/api";
-import { uploadWithProgress } from "@/lib/upload";
 import { toastError, toastSuccess } from "@/lib/toast";
 import { formatBytes, formatDate } from "@/lib/format";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Spinner } from "@/components/ui/Spinner";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { Modal } from "@/components/ui/Modal";
-import { ProgressBar } from "@/components/ui/ProgressBar";
 import { ConfirmModal } from "@/components/ui/ConfirmModal";
 import { RowMenu, type RowMenuItem } from "@/components/ui/RowMenu";
 import { CopyButton } from "@/components/ui/CopyButton";
 import { PasswordInput } from "@/components/ui/PasswordInput";
 import { ZipProgressModal } from "@/pages/storage/ZipProgressModal";
+import { UploadModal } from "@/pages/storage/UploadModal";
+import { MoveModal, RenameModal } from "@/pages/storage/MoveRenameModals";
 
 /** Label + link + copy button, used for the upload result URLs. */
 function UrlRow({ label, url }: { label: string; url: string }) {
@@ -55,10 +60,23 @@ function UrlRow({ label, url }: { label: string; url: string }) {
     );
 }
 
-interface DeleteTarget {
-    entry: StorageListEntry;
-    keys: string[]; // resolved keys to delete (folder = recursive)
+interface ZipTarget {
+    /** Folder to zip (and the base for paths inside the archive); "" = bucket root. */
+    prefix: string;
+    /** Zip only these files/folders instead of the whole prefix. */
+    keys?: string[];
+    title: string;
 }
+
+/** Live listing page size; larger folders get a "Load more" button. */
+const PAGE_SIZE = 500;
+
+const cleanPath = (p: string) =>
+    p
+        .split("/")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .join("/");
 
 /* ── URL builders (mirror the API's objects.service) ─────────────── */
 function encodeKey(key: string): string {
@@ -385,26 +403,46 @@ function CreateFileModal({
 
 export function BucketDetail() {
     const { publicId = "" } = useParams();
+    // The current folder lives in the URL (?path=a/b) so every folder visit is a history
+    // entry: the browser's and the header's back/forward buttons walk the folder trail.
+    const [searchParams, setSearchParams] = useSearchParams();
+    const prefix = cleanPath(searchParams.get("path") ?? "");
+    const setPrefix = useCallback(
+        (next: string) => {
+            const clean = cleanPath(next);
+            setSearchParams(clean ? { path: clean } : {});
+        },
+        [setSearchParams],
+    );
+
     const [bucket, setBucket] = useState<BucketView | null>(null);
     const [stats, setStats] = useState<BucketStats | null>(null);
     const [statsLoading, setStatsLoading] = useState(true);
-    const [prefix, setPrefix] = useState(""); // current folder (no trailing slash)
     const [listing, setListing] = useState<StorageListResult | null>(null);
     const [loading, setLoading] = useState(true);
+    const [loadingMore, setLoadingMore] = useState(false);
 
     const [folderSizes, setFolderSizes] = useState<Record<string, number | null>>({});
     const [linkEntry, setLinkEntry] = useState<StorageListEntry | null>(null);
     const [uploadOpen, setUploadOpen] = useState(false);
     const [createFileOpen, setCreateFileOpen] = useState(false);
     const [creatingFile, setCreatingFile] = useState(false);
-    const [zipPrefix, setZipPrefix] = useState<string | null>(null);
-    const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
+    const [zipTarget, setZipTarget] = useState<ZipTarget | null>(null);
+    const [deleteTarget, setDeleteTarget] = useState<StorageListEntry[] | null>(null);
     const [deleting, setDeleting] = useState(false);
     const [busyKey, setBusyKey] = useState<string | null>(null);
     const [copyEntry, setCopyEntry] = useState<StorageListEntry | null>(null);
     const [copying, setCopying] = useState(false);
     const [unlockTarget, setUnlockTarget] = useState<string | null>(null); // prefix pending unlock
     const [unlocking, setUnlocking] = useState(false);
+    const [moveTarget, setMoveTarget] = useState<StorageListEntry[] | null>(null);
+    const [moving, setMoving] = useState(false);
+    const [renameEntry, setRenameEntry] = useState<StorageListEntry | null>(null);
+    const [renaming, setRenaming] = useState(false);
+
+    // Selection (keys of the checked rows). Any selection puts the table in selection mode.
+    const [selected, setSelected] = useState<Set<string>>(new Set());
+    const selectionMode = selected.size > 0;
 
     const loadBucket = useCallback(async () => {
         try {
@@ -430,18 +468,42 @@ export function BucketDetail() {
         }
     }, [publicId]);
 
+    const fetchPage = useCallback(
+        (token?: string) => {
+            const qp = new URLSearchParams({ source: "live", limit: String(PAGE_SIZE) });
+            if (prefix) qp.set("prefix", prefix);
+            if (token) qp.set("token", token);
+            return api<StorageListResult>(`/admin/storage/buckets/${publicId}/objects?${qp.toString()}`);
+        },
+        [publicId, prefix],
+    );
+
     const loadListing = useCallback(async () => {
         setLoading(true);
         try {
-            const qp = new URLSearchParams({ source: "live", limit: "500" });
-            if (prefix) qp.set("prefix", prefix);
-            setListing(await api<StorageListResult>(`/admin/storage/buckets/${publicId}/objects?${qp.toString()}`));
+            setListing(await fetchPage());
         } catch (err) {
             toastError(err instanceof Error ? err.message : "Could not list objects");
         } finally {
             setLoading(false);
         }
-    }, [publicId, prefix]);
+    }, [fetchPage]);
+
+    /** Append the next page of a large folder. */
+    async function loadMore() {
+        if (!listing?.nextToken) return;
+        setLoadingMore(true);
+        try {
+            const next = await fetchPage(listing.nextToken);
+            setListing((prev) =>
+                prev ? { ...next, entries: [...prev.entries, ...next.entries.filter((e) => !prev.entries.some((p) => p.key === e.key))] } : next,
+            );
+        } catch (err) {
+            toastError(err instanceof Error ? err.message : "Could not load more");
+        } finally {
+            setLoadingMore(false);
+        }
+    }
 
     useEffect(() => {
         loadBucket();
@@ -450,7 +512,16 @@ export function BucketDetail() {
 
     useEffect(() => {
         loadListing();
+        setSelected(new Set()); // a selection never carries over to another folder
     }, [loadListing]);
+
+    // Esc leaves selection mode.
+    useEffect(() => {
+        if (!selectionMode) return;
+        const onKey = (e: KeyboardEvent) => e.key === "Escape" && setSelected(new Set());
+        window.addEventListener("keydown", onKey);
+        return () => window.removeEventListener("keydown", onKey);
+    }, [selectionMode]);
 
     // Compute each visible folder's size in the background via the stats endpoint.
     useEffect(() => {
@@ -473,49 +544,84 @@ export function BucketDetail() {
         };
     }, [listing, publicId]);
 
-    /** Recursively collect all file keys under a folder prefix (for folder delete/zip enumeration). */
-    async function collectKeys(folderPrefix: string): Promise<string[]> {
-        const qp = new URLSearchParams({ source: "live", limit: "1000", prefix: folderPrefix });
-        const res = await api<StorageListResult>(`/admin/storage/buckets/${publicId}/objects?${qp.toString()}`);
-        const keys: string[] = res.entries.filter((e) => e.type === "file").map((e) => e.key);
-        for (const folder of res.entries.filter((e) => e.type === "folder")) {
-            keys.push(...(await collectKeys(folder.key.replace(/\/$/, ""))));
-        }
-        return keys;
+    function refreshAfterChange() {
+        setSelected(new Set());
+        loadListing();
+        loadStats();
     }
 
-    async function requestDelete(entry: StorageListEntry) {
-        if (entry.type === "file") {
-            setDeleteTarget({ entry, keys: [entry.key] });
-            return;
-        }
-        setBusyKey(entry.key);
-        try {
-            const keys = await collectKeys(entry.key.replace(/\/$/, ""));
-            setDeleteTarget({ entry, keys });
-        } catch (err) {
-            toastError(err instanceof Error ? err.message : "Could not enumerate folder");
-        } finally {
-            setBusyKey(null);
-        }
+    /* ── Selection ─────────────────────────────────────────── */
+    const entries = listing?.entries ?? [];
+    const allSelected = entries.length > 0 && entries.every((e) => selected.has(e.key));
+    const someSelected = selectionMode && !allSelected;
+    const selectedEntries = entries.filter((e) => selected.has(e.key));
+
+    function toggle(key: string) {
+        setSelected((prev) => {
+            const next = new Set(prev);
+            if (next.has(key)) next.delete(key);
+            else next.add(key);
+            return next;
+        });
     }
 
+    function toggleAll() {
+        setSelected(allSelected ? new Set() : new Set(entries.map((e) => e.key)));
+    }
+
+    /* ── Actions ───────────────────────────────────────────── */
     async function confirmDelete() {
         if (!deleteTarget) return;
         setDeleting(true);
         try {
-            await api(`/admin/storage/buckets/${publicId}/objects`, {
+            // Folder keys end in "/" — the API deletes everything under them.
+            const res = await api<{ deleted: number }>(`/admin/storage/buckets/${publicId}/objects`, {
                 method: "DELETE",
-                body: { keys: deleteTarget.keys },
+                body: { keys: deleteTarget.map((e) => e.key) },
             });
-            toastSuccess(`Deleted ${deleteTarget.keys.length} object(s)`);
+            toastSuccess(`Deleted ${res?.deleted ?? deleteTarget.length} object(s)`);
             setDeleteTarget(null);
-            loadListing();
-            loadStats();
+            refreshAfterChange();
         } catch (err) {
             toastError(err instanceof Error ? err.message : "Delete failed");
         } finally {
             setDeleting(false);
+        }
+    }
+
+    async function confirmMove(destPrefix: string) {
+        if (!moveTarget) return;
+        setMoving(true);
+        try {
+            const res = await api<{ moved: number }>(`/admin/storage/buckets/${publicId}/objects/move`, {
+                method: "POST",
+                body: { keys: moveTarget.map((e) => e.key), destPrefix },
+            });
+            toastSuccess(`Moved ${res?.moved ?? moveTarget.length} object(s) to ${destPrefix || "root"}`);
+            setMoveTarget(null);
+            refreshAfterChange();
+        } catch (err) {
+            toastError(err instanceof Error ? err.message : "Move failed");
+        } finally {
+            setMoving(false);
+        }
+    }
+
+    async function confirmRename(newName: string) {
+        if (!renameEntry) return;
+        setRenaming(true);
+        try {
+            await api(`/admin/storage/buckets/${publicId}/objects/rename`, {
+                method: "POST",
+                body: { key: renameEntry.key, newName },
+            });
+            toastSuccess(`Renamed to "${newName}"`);
+            setRenameEntry(null);
+            refreshAfterChange();
+        } catch (err) {
+            toastError(err instanceof Error ? err.message : "Rename failed");
+        } finally {
+            setRenaming(false);
         }
     }
 
@@ -611,6 +717,100 @@ export function BucketDetail() {
 
     const crumbs = prefix ? prefix.split("/") : [];
     const lockedPrefixes = bucket?.lockedPrefixes ?? [];
+    const selectionLocked = selectedEntries.some((e) => isPathLocked(e.key, lockedPrefixes));
+    const parentPrefix = crumbs.slice(0, -1).join("/");
+
+    function rowMenu(entry: StorageListEntry): RowMenuItem[] {
+        const folderPrefix = entry.key.replace(/\/+$/, "");
+        const locked = isPathLocked(entry.key, lockedPrefixes);
+        const isLockedFolder = entry.type === "folder" && lockedPrefixes.includes(folderPrefix);
+        const items: RowMenuItem[] = [];
+
+        if (entry.type === "folder") {
+            items.push({
+                key: "open",
+                label: "Open folder",
+                icon: Folder,
+                onClick: () => setPrefix(folderPrefix),
+            });
+            items.push({
+                key: "zip",
+                label: "Download this folder as ZIP",
+                icon: FileArchive,
+                onClick: () => setZipTarget({ prefix: folderPrefix, title: `Download "${entry.name}" as ZIP` }),
+            });
+        } else {
+            items.push({
+                key: "preview",
+                label: "Preview / download",
+                icon: Eye,
+                loading: busyKey === entry.key,
+                onClick: () => previewFile(entry),
+            });
+        }
+        items.push({ key: "select", label: selected.has(entry.key) ? "Deselect" : "Select", icon: CheckSquare, onClick: () => toggle(entry.key) });
+        items.push({
+            key: "rename",
+            label: "Rename",
+            icon: Pencil,
+            disabled: locked,
+            disabledReason: "Locked — unlock the folder to rename",
+            onClick: () => setRenameEntry(entry),
+        });
+        items.push({
+            key: "move",
+            label: "Move to…",
+            icon: FolderInput,
+            disabled: locked,
+            disabledReason: "Locked — unlock the folder to move",
+            onClick: () => setMoveTarget([entry]),
+        });
+        items.push({ key: "copy-path", label: "Copy path", icon: Copy, onClick: () => copyToClipboard(entry.key, "Path") });
+        if (bucket) {
+            items.push({
+                key: "copy-bucket-id",
+                label: "Copy bucket ID",
+                icon: Hash,
+                onClick: () => copyToClipboard(bucket.publicId, "Bucket ID"),
+            });
+        }
+        if (entry.type === "file" && bucket) {
+            items.push({
+                key: "copy-url",
+                label: "Copy public URL",
+                icon: LinkIcon,
+                onClick: () => copyToClipboard(buildPublicUrl(bucket, entry.key), "URL"),
+            });
+            items.push({ key: "links", label: "Get links", icon: LinkIcon, onClick: () => setLinkEntry(entry) });
+            items.push({ key: "copy-file", label: "Copy…", icon: Files, onClick: () => setCopyEntry(entry) });
+        }
+        if (entry.type === "folder") {
+            items.push(
+                isLockedFolder
+                    ? { key: "unlock", label: "Unlock folder", icon: Unlock, onClick: () => setUnlockTarget(folderPrefix) }
+                    : {
+                          key: "lock",
+                          label: "Lock folder (disable delete)",
+                          icon: Lock,
+                          loading: busyKey === entry.key,
+                          onClick: () => lockFolder(entry),
+                      },
+            );
+        }
+        items.push({
+            key: "delete",
+            label: "Delete",
+            icon: Trash2,
+            tone: "danger",
+            disabled: locked,
+            disabledReason: "Locked — unlock the folder to delete",
+            onClick: () => setDeleteTarget([entry]),
+        });
+        return items;
+    }
+
+    const thCls = "sticky top-0 z-10 border-b border-gray-100 bg-gray-50 px-4 py-3 text-left text-[11px] font-semibold uppercase tracking-wider text-gray-400";
+    const deleteFolders = deleteTarget?.filter((e) => e.type === "folder").length ?? 0;
 
     return (
         <>
@@ -659,51 +859,103 @@ export function BucketDetail() {
                 />
             </div>
 
-            {/* Browser toolbar */}
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-gray-200 bg-white px-4 py-3 shadow-sm">
-                <div className="flex min-w-0 items-center gap-1 text-sm text-gray-600">
-                    <button
-                        onClick={() => setPrefix("")}
-                        className="rounded px-1.5 py-0.5 font-medium hover:bg-gray-100"
-                    >
-                        root
-                    </button>
-                    {crumbs.map((seg, i) => {
-                        const path = crumbs.slice(0, i + 1).join("/");
-                        return (
-                            <span key={path} className="flex items-center gap-1">
-                                <ChevronRight size={13} className="text-gray-300" />
-                                <button
-                                    onClick={() => setPrefix(path)}
-                                    className="rounded px-1.5 py-0.5 hover:bg-gray-100"
-                                >
-                                    {seg}
-                                </button>
-                            </span>
-                        );
-                    })}
+            {/* Browser toolbar — swaps to bulk actions while rows are selected */}
+            {selectionMode ? (
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-indigo-200 bg-indigo-50/70 px-4 py-3 shadow-sm">
+                    <div className="flex items-center gap-2 text-sm text-indigo-900">
+                        <button
+                            onClick={() => setSelected(new Set())}
+                            title="Clear selection (Esc)"
+                            className="rounded-lg p-1 text-indigo-500 hover:bg-indigo-100"
+                        >
+                            <X size={16} />
+                        </button>
+                        <span className="font-semibold">{selected.size} selected</span>
+                        <button onClick={toggleAll} className="rounded px-1.5 py-0.5 text-xs font-medium text-indigo-600 hover:bg-indigo-100">
+                            {allSelected ? "Deselect all" : `Select all ${entries.length}`}
+                        </button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                        <ToolbarButton
+                            icon={FolderInput}
+                            label="Move"
+                            disabled={selectionLocked}
+                            title={selectionLocked ? "Some items are in a locked folder" : "Move to another folder"}
+                            onClick={() => setMoveTarget(selectedEntries)}
+                        />
+                        <ToolbarButton
+                            icon={FileArchive}
+                            label="Download ZIP"
+                            onClick={() =>
+                                setZipTarget({
+                                    prefix,
+                                    keys: selectedEntries.map((e) => e.key),
+                                    title: `Download ${selectedEntries.length} item(s) as ZIP`,
+                                })
+                            }
+                        />
+                        <ToolbarButton
+                            icon={Copy}
+                            label="Copy paths"
+                            onClick={() => copyToClipboard(selectedEntries.map((e) => e.key).join("\n"), `${selectedEntries.length} path(s)`)}
+                        />
+                        <ToolbarButton
+                            icon={Trash2}
+                            label="Delete"
+                            tone="danger"
+                            disabled={selectionLocked}
+                            title={selectionLocked ? "Some items are in a locked folder" : "Delete selected"}
+                            onClick={() => setDeleteTarget(selectedEntries)}
+                        />
+                    </div>
                 </div>
-                <div className="flex items-center gap-2">
-                    <button
-                        onClick={() => setZipPrefix(prefix)}
-                        className="flex h-9 items-center gap-1.5 rounded-lg border border-gray-200 px-3 text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors"
-                    >
-                        <FileArchive size={15} /> {prefix ? "Download folder" : "Download bucket"}
-                    </button>
-                    <button
-                        onClick={() => setCreateFileOpen(true)}
-                        className="flex h-9 items-center gap-1.5 rounded-lg border border-gray-200 px-3 text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors"
-                    >
-                        <FilePlus size={15} /> Create file
-                    </button>
-                    <button
-                        onClick={() => setUploadOpen(true)}
-                        className="flex h-9 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-sm font-medium text-white hover:bg-emerald-700 transition-colors"
-                    >
-                        <Upload size={15} /> Upload
-                    </button>
+            ) : (
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-gray-200 bg-white px-4 py-3 shadow-sm">
+                    <div className="flex min-w-0 items-center gap-1 text-sm text-gray-600">
+                        <button
+                            onClick={() => setPrefix(parentPrefix)}
+                            disabled={!prefix}
+                            title="Up to the parent folder"
+                            className="mr-1 flex h-7 w-7 items-center justify-center rounded-lg border border-gray-200 text-gray-500 hover:bg-gray-50 disabled:opacity-40 disabled:hover:bg-transparent"
+                        >
+                            <CornerLeftUp size={14} />
+                        </button>
+                        <button onClick={() => setPrefix("")} className="rounded px-1.5 py-0.5 font-medium hover:bg-gray-100">
+                            root
+                        </button>
+                        {crumbs.map((seg, i) => {
+                            const path = crumbs.slice(0, i + 1).join("/");
+                            return (
+                                <span key={path} className="flex min-w-0 items-center gap-1">
+                                    <ChevronRight size={13} className="shrink-0 text-gray-300" />
+                                    <button
+                                        onClick={() => setPrefix(path)}
+                                        className={`truncate rounded px-1.5 py-0.5 hover:bg-gray-100 ${i === crumbs.length - 1 ? "font-medium text-gray-900" : ""}`}
+                                    >
+                                        {seg}
+                                    </button>
+                                </span>
+                            );
+                        })}
+                    </div>
+                    <div className="flex items-center gap-2">
+                        <ToolbarButton
+                            icon={FileArchive}
+                            label={prefix ? "Download folder" : "Download bucket"}
+                            onClick={() =>
+                                setZipTarget({ prefix, title: prefix ? `Download "${prefix}" as ZIP` : "Download bucket as ZIP" })
+                            }
+                        />
+                        <ToolbarButton icon={FilePlus} label="Create file" onClick={() => setCreateFileOpen(true)} />
+                        <button
+                            onClick={() => setUploadOpen(true)}
+                            className="flex h-9 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-sm font-medium text-white hover:bg-emerald-700 transition-colors"
+                        >
+                            <Upload size={15} /> Upload
+                        </button>
+                    </div>
                 </div>
-            </div>
+            )}
 
             {/* Listing */}
             <div className="overflow-hidden rounded-2xl border border-gray-200 bg-white shadow-sm max-h-[min(63vh,600px)] overflow-y-auto">
@@ -711,127 +963,59 @@ export function BucketDetail() {
                     <div className="flex items-center justify-center py-16">
                         <Spinner size="lg" />
                     </div>
-                ) : !listing || listing.entries.length === 0 ? (
+                ) : entries.length === 0 ? (
                     <EmptyState icon={Folder} title="Empty folder" description="Upload files or pick another folder." />
                 ) : (
                     <table className="w-full table-fixed text-sm">
                         <thead>
                             <tr>
-                                <th className="sticky top-0 z-10 border-b border-gray-100 bg-gray-50 px-4 py-3 text-left text-[11px] font-semibold uppercase tracking-wider text-gray-400">
-                                    Name
+                                <th className={`${thCls} w-12 pr-0`}>
+                                    <Checkbox checked={allSelected} indeterminate={someSelected} onChange={toggleAll} title={allSelected ? "Deselect all" : "Select all"} />
                                 </th>
-                                <th className="sticky top-0 z-10 w-28 border-b border-gray-100 bg-gray-50 px-4 py-3 text-left text-[11px] font-semibold uppercase tracking-wider text-gray-400">
-                                    Size
-                                </th>
-                                <th className="sticky top-0 z-10 w-32 border-b border-gray-100 bg-gray-50 px-4 py-3 text-left text-[11px] font-semibold uppercase tracking-wider text-gray-400">
-                                    Modified
-                                </th>
+                                <th className={thCls}>Name</th>
+                                <th className={`${thCls} w-28`}>Size</th>
+                                <th className={`${thCls} w-32`}>Modified</th>
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-gray-50">
-                            {listing.entries.map((entry) => {
+                            {entries.map((entry) => {
+                                const isSelected = selected.has(entry.key);
                                 const folderPrefix = entry.key.replace(/\/+$/, "");
-                                const locked = isPathLocked(entry.key, lockedPrefixes);
-                                const isLockedFolder = entry.type === "folder" && lockedPrefixes.includes(folderPrefix);
-                                const items: RowMenuItem[] = [];
-
-                                if (entry.type === "file") {
-                                    items.push({
-                                        key: "preview",
-                                        label: "Preview",
-                                        icon: Eye,
-                                        loading: busyKey === entry.key,
-                                        onClick: () => previewFile(entry),
-                                    });
-                                }
-                                items.push({
-                                    key: "copy-path",
-                                    label: "Copy path",
-                                    icon: Copy,
-                                    onClick: () => copyToClipboard(entry.key, "Path"),
-                                });
-                                if (bucket) {
-                                    items.push({
-                                        key: "copy-bucket-id",
-                                        label: "Copy bucket ID",
-                                        icon: Hash,
-                                        onClick: () => copyToClipboard(bucket.publicId, "Bucket ID"),
-                                    });
-                                }
-                                if (entry.type === "file" && bucket) {
-                                    items.push({
-                                        key: "copy-url",
-                                        label: "Copy public URL",
-                                        icon: LinkIcon,
-                                        onClick: () => copyToClipboard(buildPublicUrl(bucket, entry.key), "URL"),
-                                    });
-                                    items.push({
-                                        key: "links",
-                                        label: "Get links",
-                                        icon: LinkIcon,
-                                        onClick: () => setLinkEntry(entry),
-                                    });
-                                    items.push({
-                                        key: "copy-file",
-                                        label: "Copy…",
-                                        icon: Files,
-                                        onClick: () => setCopyEntry(entry),
-                                    });
-                                }
-                                if (entry.type === "folder") {
-                                    items.push({
-                                        key: "zip",
-                                        label: "Download folder (ZIP)",
-                                        icon: FileArchive,
-                                        onClick: () => setZipPrefix(folderPrefix),
-                                    });
-                                    items.push(
-                                        isLockedFolder
-                                            ? {
-                                                  key: "unlock",
-                                                  label: "Unlock folder",
-                                                  icon: Unlock,
-                                                  onClick: () => setUnlockTarget(folderPrefix),
-                                              }
-                                            : {
-                                                  key: "lock",
-                                                  label: "Lock folder (disable delete)",
-                                                  icon: Lock,
-                                                  loading: busyKey === entry.key,
-                                                  onClick: () => lockFolder(entry),
-                                              }
-                                    );
-                                }
-                                items.push({
-                                    key: "delete",
-                                    label: "Delete",
-                                    icon: Trash2,
-                                    tone: "danger",
-                                    loading: busyKey === entry.key,
-                                    disabled: locked,
-                                    disabledReason: "Locked — unlock the folder to delete",
-                                    onClick: () => requestDelete(entry),
-                                });
-
                                 return (
-                                    <tr key={entry.key} className="hover:bg-gray-50/50 transition-colors">
+                                    <tr
+                                        key={entry.key}
+                                        className={`group transition-colors ${isSelected ? "bg-indigo-50/60" : "hover:bg-gray-50/50"}`}
+                                    >
+                                        <td className="w-12 py-3 pl-4 pr-0">
+                                            <span className={selectionMode || isSelected ? "" : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"}>
+                                                <Checkbox checked={isSelected} onChange={() => toggle(entry.key)} title={isSelected ? "Deselect" : "Select"} />
+                                            </span>
+                                        </td>
                                         <td className="px-4 py-3">
                                             <div className="flex items-center gap-1">
-                                                <RowMenu items={items} align="left" />
+                                                <RowMenu items={rowMenu(entry)} align="left" />
                                                 {entry.type === "folder" ? (
                                                     <button
-                                                        onClick={() => setPrefix(entry.key.replace(/\/$/, ""))}
-                                                        title={entry.name}
-                                                        className="flex min-w-0 flex-1 items-center gap-2 font-medium text-gray-900 hover:text-indigo-600"
+                                                        // In selection mode a click toggles; otherwise it opens the folder.
+                                                        onClick={() => (selectionMode ? toggle(entry.key) : setPrefix(folderPrefix))}
+                                                        title={selectionMode ? `Select ${entry.name}` : `Open ${entry.name}`}
+                                                        className="flex min-w-0 flex-1 items-center gap-2 text-left font-medium text-gray-900 hover:text-indigo-600"
                                                     >
                                                         <Folder size={15} className="shrink-0 text-indigo-400" />
                                                         <span className="truncate">{entry.name}</span>
+                                                        {isPathLocked(entry.key, lockedPrefixes) && <Lock size={12} className="shrink-0 text-amber-500" />}
                                                     </button>
                                                 ) : (
-                                                    <span className="flex min-w-0 flex-1 items-center gap-2 text-gray-700" title={entry.name}>
+                                                    <button
+                                                        // Clicking a file selects it (entering selection mode).
+                                                        onClick={() => toggle(entry.key)}
+                                                        onDoubleClick={() => previewFile(entry)}
+                                                        title={`${entry.name} — click to select, double-click to open`}
+                                                        className="flex min-w-0 flex-1 items-center gap-2 text-left text-gray-700"
+                                                    >
                                                         <FileIcon size={15} className="shrink-0 text-gray-400" />
                                                         <span className="truncate">{entry.name}</span>
-                                                    </span>
+                                                    </button>
                                                 )}
                                             </div>
                                         </td>
@@ -852,6 +1036,18 @@ export function BucketDetail() {
                             })}
                         </tbody>
                     </table>
+                )}
+                {!loading && listing?.nextToken && (
+                    <div className="flex items-center justify-center gap-3 border-t border-gray-100 py-3 text-xs text-gray-500">
+                        Showing {entries.length.toLocaleString()} items
+                        <button
+                            onClick={loadMore}
+                            disabled={loadingMore}
+                            className="flex items-center gap-1.5 rounded-lg border border-gray-200 px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                        >
+                            {loadingMore && <Spinner size="sm" />} Load more
+                        </button>
+                    </div>
                 )}
             </div>
 
@@ -878,13 +1074,20 @@ export function BucketDetail() {
 
             <ConfirmModal
                 isOpen={!!deleteTarget}
-                title={deleteTarget?.entry.type === "folder" ? "Delete folder" : "Delete file"}
+                title={deleteTarget?.length === 1 ? (deleteTarget[0].type === "folder" ? "Delete folder" : "Delete file") : "Delete items"}
                 message={
-                    <>
-                        Permanently delete <strong>{deleteTarget?.entry.name}</strong>
-                        {deleteTarget?.entry.type === "folder" ? ` and its ${deleteTarget?.keys.length} file(s)` : ""}?
-                        This cannot be undone.
-                    </>
+                    deleteTarget?.length === 1 ? (
+                        <>
+                            Permanently delete <strong>{deleteTarget[0].name}</strong>
+                            {deleteTarget[0].type === "folder" ? " and everything inside it" : ""}? This cannot be undone.
+                        </>
+                    ) : (
+                        <>
+                            Permanently delete <strong>{deleteTarget?.length} items</strong>
+                            {deleteFolders > 0 ? `, including ${deleteFolders} folder(s) and everything inside them` : ""}? This
+                            cannot be undone.
+                        </>
+                    )
                 }
                 confirmLabel="Delete"
                 busy={deleting}
@@ -892,14 +1095,30 @@ export function BucketDetail() {
                 onClose={() => setDeleteTarget(null)}
             />
 
-            {zipPrefix !== null && (
+            {zipTarget && (
                 <ZipProgressModal
-                    isOpen={zipPrefix !== null}
+                    isOpen
                     bucketPublicId={publicId}
-                    prefix={zipPrefix || undefined}
-                    title={zipPrefix ? `Download "${zipPrefix}" as ZIP` : "Download bucket as ZIP"}
-                    onClose={() => setZipPrefix(null)}
+                    prefix={zipTarget.prefix || undefined}
+                    keys={zipTarget.keys}
+                    title={zipTarget.title}
+                    onClose={() => setZipTarget(null)}
                 />
+            )}
+
+            {moveTarget && (
+                <MoveModal
+                    publicId={publicId}
+                    entries={moveTarget}
+                    currentFolder={prefix}
+                    busy={moving}
+                    onClose={() => setMoveTarget(null)}
+                    onConfirm={confirmMove}
+                />
+            )}
+
+            {renameEntry && (
+                <RenameModal entry={renameEntry} busy={renaming} onClose={() => setRenameEntry(null)} onConfirm={confirmRename} />
             )}
 
             {linkEntry && bucket && (
@@ -942,6 +1161,66 @@ export function BucketDetail() {
     );
 }
 
+function ToolbarButton({
+    icon: Icon,
+    label,
+    onClick,
+    disabled,
+    title,
+    tone = "default",
+}: {
+    icon: typeof Boxes;
+    label: string;
+    onClick: () => void;
+    disabled?: boolean;
+    title?: string;
+    tone?: "default" | "danger";
+}) {
+    const toneCls =
+        tone === "danger"
+            ? "border-red-200 bg-white text-red-600 hover:bg-red-50"
+            : "border-gray-200 bg-white text-gray-700 hover:bg-gray-50";
+    return (
+        <button
+            onClick={onClick}
+            disabled={disabled}
+            title={title}
+            className={`flex h-9 items-center gap-1.5 rounded-lg border px-3 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${toneCls}`}
+        >
+            <Icon size={15} /> {label}
+        </button>
+    );
+}
+
+/** Native checkbox that also supports the "some selected" (indeterminate) state. */
+function Checkbox({
+    checked,
+    indeterminate = false,
+    onChange,
+    title,
+}: {
+    checked: boolean;
+    indeterminate?: boolean;
+    onChange: () => void;
+    title?: string;
+}) {
+    const ref = useRef<HTMLInputElement>(null);
+    useEffect(() => {
+        if (ref.current) ref.current.indeterminate = indeterminate;
+    }, [indeterminate]);
+    return (
+        <input
+            ref={ref}
+            type="checkbox"
+            checked={checked}
+            onChange={onChange}
+            title={title}
+            aria-label={title}
+            className="h-4 w-4 cursor-pointer rounded border-gray-300 accent-indigo-600"
+        />
+    );
+}
+
 function StatCard({
     icon: Icon,
     label,
@@ -971,301 +1250,5 @@ function StatCard({
                 </div>
             </div>
         </div>
-    );
-}
-
-interface FolderProgress {
-    total: number;
-    done: number;
-    failed: { path: string; error: string }[];
-    current: string;
-    currentPct: number;
-    finished: boolean;
-    cancelled: boolean;
-}
-
-function UploadModal({
-    publicId,
-    prefix,
-    onClose,
-    onUploaded,
-}: {
-    publicId: string;
-    prefix: string;
-    onClose: () => void;
-    onUploaded: () => void;
-}) {
-    const [tab, setTab] = useState<"file" | "folder">("file");
-    const [isPrivate, setIsPrivate] = useState(true);
-    const [uploadPrefix, setUploadPrefix] = useState(prefix);
-
-    // Single-file mode
-    const [file, setFile] = useState<File | null>(null);
-    const [convertToWebp, setConvertToWebp] = useState(false);
-    const [compress, setCompress] = useState(false);
-    const [quality, setQuality] = useState(80);
-    const [pct, setPct] = useState<number | null>(null);
-    const [result, setResult] = useState<UploadResult | null>(null);
-    const cancelRef = useRef<(() => void) | null>(null);
-
-    // Folder mode
-    const [folderFiles, setFolderFiles] = useState<File[]>([]);
-    const [folderProgress, setFolderProgress] = useState<FolderProgress | null>(null);
-    const folderCancelRef = useRef(false);
-
-    async function start() {
-        if (!file) return;
-        const form = new FormData();
-        form.append("file", file);
-        if (uploadPrefix) form.append("prefix", uploadPrefix);
-        form.append("private", String(isPrivate));
-        if (convertToWebp) form.append("convertToWebp", "true");
-        if (compress) form.append("compress", "true");
-        if (convertToWebp || compress) form.append("quality", String(quality));
-
-        setPct(0);
-        const handle = uploadWithProgress<UploadResult>(
-            `/admin/storage/buckets/${publicId}/objects/upload`,
-            form,
-            (p) => setPct(p),
-        );
-        cancelRef.current = handle.cancel;
-        try {
-            const res = await handle.promise;
-            setResult(res);
-            toastSuccess("File uploaded");
-            onUploaded();
-        } catch (err) {
-            toastError(err instanceof Error ? err.message : "Upload failed");
-            setPct(null);
-        } finally {
-            cancelRef.current = null;
-        }
-    }
-
-    /** Upload every file in the picked folder one-by-one, preserving its relative path verbatim. */
-    async function startFolder() {
-        if (folderFiles.length === 0) return;
-        folderCancelRef.current = false;
-        const failed: { path: string; error: string }[] = [];
-        setFolderProgress({ total: folderFiles.length, done: 0, failed: [], current: "", currentPct: 0, finished: false, cancelled: false });
-
-        for (let i = 0; i < folderFiles.length; i++) {
-            if (folderCancelRef.current) break;
-            const f = folderFiles[i];
-            const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
-            const keyPath = [uploadPrefix.trim(), rel].filter(Boolean).join("/");
-
-            const form = new FormData();
-            form.append("file", f);
-            form.append("keyPath", keyPath); // raw: preserve name/ext, overwrite, no processing
-            form.append("private", String(isPrivate));
-
-            setFolderProgress((p) => p && { ...p, current: rel, currentPct: 0 });
-            const handle = uploadWithProgress<UploadResult>(
-                `/admin/storage/buckets/${publicId}/objects/upload`,
-                form,
-                (cp) => setFolderProgress((p) => p && { ...p, currentPct: cp }),
-            );
-            try {
-                await handle.promise;
-            } catch (err) {
-                failed.push({ path: rel, error: err instanceof Error ? err.message : "failed" });
-            }
-            setFolderProgress((p) => p && { ...p, done: i + 1, failed: [...failed] });
-        }
-
-        const cancelled = folderCancelRef.current;
-        setFolderProgress((p) => p && { ...p, finished: true, current: "", cancelled });
-        onUploaded();
-        if (cancelled) toastError("Folder upload cancelled");
-        else if (failed.length === 0) toastSuccess(`Uploaded ${folderFiles.length} files`);
-        else toastError(`${failed.length} of ${folderFiles.length} files failed`);
-    }
-
-    const isImage = file?.type.startsWith("image/") && file.type !== "image/svg+xml";
-    const folderRoot = folderFiles[0]
-        ? (folderFiles[0] as File & { webkitRelativePath?: string }).webkitRelativePath?.split("/")[0]
-        : undefined;
-    const folderRunning = folderProgress !== null && !folderProgress.finished;
-    const folderPct = folderProgress
-        ? Math.round(((folderProgress.done + folderProgress.currentPct / 100) / folderProgress.total) * 100)
-        : 0;
-
-    return (
-        <Modal isOpen onClose={onClose} title="Upload" size="md">
-            {result ? (
-                <div className="space-y-3">
-                    <div className="rounded-xl border border-emerald-100 bg-emerald-50 p-3 text-sm text-emerald-800">
-                        Uploaded as <code className="font-mono text-xs">{result.key}</code>
-                    </div>
-                    <UrlRow label={result.presigned ? "Presigned URL (expires)" : "Public URL"} url={result.url} />
-                    {result.endpointUrl && result.endpointUrl !== result.url && (
-                        <UrlRow label="Provider endpoint URL" url={result.endpointUrl} />
-                    )}
-                    <button
-                        onClick={onClose}
-                        className="w-full rounded-lg border border-gray-200 px-3 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50"
-                    >
-                        Done
-                    </button>
-                </div>
-            ) : (
-                <div className="space-y-4">
-                    {/* Mode tabs */}
-                    <div className="flex gap-1 rounded-lg bg-gray-100 p-1">
-                        {(["file", "folder"] as const).map((t) => (
-                            <button
-                                key={t}
-                                onClick={() => setTab(t)}
-                                disabled={pct !== null || folderRunning}
-                                className={`flex-1 rounded-md px-3 py-1.5 text-sm font-medium capitalize transition-colors ${
-                                    tab === t ? "bg-white text-gray-900 shadow-sm" : "text-gray-500 hover:text-gray-700"
-                                }`}
-                            >
-                                {t === "file" ? "Single file" : "Folder"}
-                            </button>
-                        ))}
-                    </div>
-
-                    {tab === "file" ? (
-                        <>
-                            <input
-                                type="file"
-                                onChange={(e) => setFile(e.target.files?.[0] ?? null)}
-                                className="block w-full text-sm text-gray-600 file:mr-3 file:rounded-lg file:border-0 file:bg-indigo-50 file:px-3 file:py-2 file:text-sm file:font-medium file:text-indigo-600"
-                            />
-
-                            <div>
-                                <label className="mb-1.5 block text-xs font-medium text-gray-700">Folder (prefix)</label>
-                                <input
-                                    className={inputCls}
-                                    value={uploadPrefix}
-                                    onChange={(e) => setUploadPrefix(e.target.value)}
-                                    placeholder="documents/students"
-                                />
-                            </div>
-
-                            <label className="flex items-center gap-2 text-sm text-gray-600">
-                                <input type="checkbox" checked={isPrivate} onChange={(e) => setIsPrivate(e.target.checked)} />
-                                Private object (returns a presigned URL)
-                            </label>
-
-                            {isImage && (
-                                <div className="space-y-2 rounded-xl border border-gray-100 bg-gray-50/60 p-3">
-                                    <label className="flex items-center gap-2 text-sm text-gray-600">
-                                        <input type="checkbox" checked={convertToWebp} onChange={(e) => setConvertToWebp(e.target.checked)} /> Convert to WebP
-                                    </label>
-                                    <label className="flex items-center gap-2 text-sm text-gray-600">
-                                        <input type="checkbox" checked={compress} onChange={(e) => setCompress(e.target.checked)} /> Compress
-                                    </label>
-                                    {(convertToWebp || compress) && (
-                                        <div className="flex items-center gap-2 text-sm text-gray-600">
-                                            <span>Quality</span>
-                                            <input type="range" min={1} max={100} value={quality} onChange={(e) => setQuality(Number(e.target.value))} className="flex-1" />
-                                            <span className="w-8 text-right font-medium">{quality}</span>
-                                        </div>
-                                    )}
-                                </div>
-                            )}
-
-                            {pct !== null && <ProgressBar value={pct} tone="emerald" label="Uploading…" />}
-
-                            <div className="flex gap-2 pt-1">
-                                <button onClick={onClose} className="flex-1 rounded-lg border border-gray-200 px-3 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50">
-                                    Cancel
-                                </button>
-                                <button
-                                    onClick={start}
-                                    disabled={!file || pct !== null}
-                                    className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2.5 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
-                                >
-                                    {pct !== null && <Spinner size="sm" />}
-                                    Upload
-                                </button>
-                            </div>
-                        </>
-                    ) : (
-                        <>
-                            <input
-                                type="file"
-                                multiple
-                                ref={(el) => {
-                                    // webkitdirectory isn't a typed React attr; set it on the DOM node.
-                                    if (el) el.setAttribute("webkitdirectory", "");
-                                }}
-                                onChange={(e) => setFolderFiles(Array.from(e.target.files ?? []))}
-                                disabled={folderRunning}
-                                className="block w-full text-sm text-gray-600 file:mr-3 file:rounded-lg file:border-0 file:bg-indigo-50 file:px-3 file:py-2 file:text-sm file:font-medium file:text-indigo-600"
-                            />
-
-                            {folderFiles.length > 0 && (
-                                <p className="text-xs text-gray-500">
-                                    <strong>{folderFiles.length}</strong> file(s){folderRoot ? ` from “${folderRoot}”` : ""} — uploaded verbatim (names, extensions, and subfolders preserved; overwrites existing).
-                                </p>
-                            )}
-
-                            <div>
-                                <label className="mb-1.5 block text-xs font-medium text-gray-700">
-                                    Destination prefix <span className="font-normal text-gray-400">optional — prepended to each path</span>
-                                </label>
-                                <input className={inputCls} value={uploadPrefix} onChange={(e) => setUploadPrefix(e.target.value)} placeholder="e.g. backups/2026" disabled={folderRunning} />
-                            </div>
-
-                            <label className="flex items-center gap-2 text-sm text-gray-600">
-                                <input type="checkbox" checked={isPrivate} onChange={(e) => setIsPrivate(e.target.checked)} disabled={folderRunning} />
-                                Upload as private objects
-                            </label>
-
-                            {folderProgress && (
-                                <div className="space-y-2 rounded-xl border border-gray-100 bg-gray-50/60 p-3">
-                                    <ProgressBar
-                                        value={folderPct}
-                                        tone={folderProgress.cancelled ? "amber" : "emerald"}
-                                        label={`${folderProgress.done}/${folderProgress.total} files`}
-                                    />
-                                    {folderProgress.current && <p className="truncate text-xs text-gray-500" title={folderProgress.current}>Uploading: {folderProgress.current}</p>}
-                                    {folderProgress.finished && folderProgress.failed.length > 0 && (
-                                        <div className="max-h-24 overflow-y-auto text-xs text-red-600">
-                                            {folderProgress.failed.map((f) => (
-                                                <p key={f.path} className="truncate" title={`${f.path}: ${f.error}`}>✗ {f.path}</p>
-                                            ))}
-                                        </div>
-                                    )}
-                                    {folderProgress.finished && folderProgress.failed.length === 0 && !folderProgress.cancelled && (
-                                        <p className="text-xs text-emerald-600">All files uploaded ✓</p>
-                                    )}
-                                </div>
-                            )}
-
-                            <div className="flex gap-2 pt-1">
-                                {folderProgress?.finished ? (
-                                    <button onClick={onClose} className="flex-1 rounded-lg border border-gray-200 px-3 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50">
-                                        Close
-                                    </button>
-                                ) : (
-                                    <>
-                                        <button
-                                            onClick={() => (folderRunning ? (folderCancelRef.current = true) : onClose())}
-                                            className="flex-1 rounded-lg border border-gray-200 px-3 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50"
-                                        >
-                                            {folderRunning ? "Cancel" : "Close"}
-                                        </button>
-                                        <button
-                                            onClick={startFolder}
-                                            disabled={folderFiles.length === 0 || folderRunning}
-                                            className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2.5 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
-                                        >
-                                            {folderRunning && <Spinner size="sm" />}
-                                            Upload folder
-                                        </button>
-                                    </>
-                                )}
-                            </div>
-                        </>
-                    )}
-                </div>
-            )}
-        </Modal>
     );
 }

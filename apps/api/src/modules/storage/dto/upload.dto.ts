@@ -32,6 +32,18 @@ export class UploadDto {
     @MaxLength(1024)
     keyPath?: string;
 
+    @ApiPropertyOptional({
+        example: "Annual Report 2026.pdf",
+        description:
+            "Exact file name (with extension) to store under `prefix`, verbatim — no slugify. " +
+            "Omit to use the slugified original name. Taken names get a -1, -2 … suffix; " +
+            "WebP conversion still swaps the extension.",
+    })
+    @IsOptional()
+    @IsString()
+    @MaxLength(255)
+    fileName?: string;
+
     @ApiPropertyOptional({ example: true, description: "Store as a private object (default: true). Returns a presigned URL." })
     @IsOptional()
     @IsString()
