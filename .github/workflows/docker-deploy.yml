@@ -13,6 +13,15 @@ on:
         branches:
             - master
     workflow_dispatch:
+        inputs:
+            db_sync:
+                description: "Database step before the new container starts"
+                type: choice
+                default: migrate
+                options:
+                    - migrate # prisma migrate deploy (falls back to db push on a DB with no migration history)
+                    - push # prisma db push (never with --accept-data-loss)
+                    - none # skip the database step
 
 env:
     IMAGE: ghcr.io/syedamirali/server-panel
@@ -86,15 +95,52 @@ jobs:
                         sleep $((i * 10))
                       done
 
-                      # 3. recreate the running container from the server's compose
+                      # 3. bring the database schema up to date BEFORE the new code
+                      #    starts. This runs in a one-off container of the freshly
+                      #    pulled image (same .env), so if it fails the deploy stops
+                      #    here and the old container keeps serving.
+                      #    - migrate: `prisma migrate deploy` applies pending migrations.
+                      #      A database that was created with `db push` has no migration
+                      #      history (Prisma error P3005); then fall back to `db push`.
+                      #    - push: `prisma db push`. Without --accept-data-loss it
+                      #      refuses any change that would drop data, failing the deploy.
+                      DB_SYNC="${{ inputs.db_sync || 'migrate' }}"
+                      SCHEMA="apps/api/prisma/schema.prisma"
+                      prisma() {
+                        docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T app \
+                          node_modules/.bin/prisma "$@" --schema "$SCHEMA"
+                      }
+                      echo "Database step: $DB_SYNC"
+                      case "$DB_SYNC" in
+                        migrate)
+                          if out=$(prisma migrate deploy 2>&1); then
+                            echo "$out"
+                          else
+                            echo "$out"
+                            if echo "$out" | grep -q "P3005"; then
+                              echo "WARNING: no migration history in this database; falling back to prisma db push"
+                              prisma db push --skip-generate
+                            else
+                              echo "prisma migrate deploy failed; the old container is still running"
+                              exit 1
+                            fi
+                          fi
+                          ;;
+                        push)
+                          prisma db push --skip-generate
+                          ;;
+                        none)
+                          echo "Skipping the database step"
+                          ;;
+                        *)
+                          echo "Unknown db_sync value: $DB_SYNC"
+                          exit 1
+                          ;;
+                      esac
+
+                      # 4. recreate the running container from the server's compose
                       #    file. The image is already local, so this never builds.
                       docker compose -f "$COMPOSE_FILE" up -d
-
-                      # 4. migrations are NOT run automatically — the same reason
-                      #    there is no entrypoint script: schema changes stay a
-                      #    deliberate act. Run them yourself when a deploy needs
-                      #    them, or uncomment the line below to make it automatic.
-                      # docker compose -f "$COMPOSE_FILE" exec -T app yarn migrate:deploy
 
                       # 5. clean up the now-dangling previous image layers
                       docker image prune -f
