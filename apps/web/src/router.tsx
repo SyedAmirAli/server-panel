@@ -20,6 +20,9 @@ import { Studio } from "@/pages/studio/Studio";
 import { Buckets } from "@/pages/storage/Buckets";
 import { BucketDetail } from "@/pages/storage/BucketDetail";
 import { StorageKeys } from "@/pages/storage/StorageKeys";
+import { ScheduledTasks } from "@/pages/schedules/ScheduledTasks";
+import { ScheduledTaskForm } from "@/pages/schedules/ScheduledTaskForm";
+import { ScheduledTaskDetail } from "@/pages/schedules/ScheduledTaskDetail";
 
 export const router = createBrowserRouter([
     // Outside the app shell on purpose — this is what Chromium prints and what
@@ -45,6 +48,10 @@ export const router = createBrowserRouter([
             { path: "storage", element: <Buckets /> },
             { path: "storage/keys", element: <StorageKeys /> },
             { path: "storage/:publicId", element: <BucketDetail /> },
+            { path: "schedules", element: <ScheduledTasks /> },
+            { path: "schedules/new", element: <ScheduledTaskForm /> },
+            { path: "schedules/:id", element: <ScheduledTaskDetail /> },
+            { path: "schedules/:id/edit", element: <ScheduledTaskForm key="edit" /> },
             { path: "audit-log", element: <AuditLog /> },
             { path: "sent-messages", element: <SentMessages /> },
             { path: "mailboxes", element: <Mailboxes /> },

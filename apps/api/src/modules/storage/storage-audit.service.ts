@@ -17,6 +17,8 @@ export enum StorageAuditAction {
     OBJECT_CREATE = "storage.object.create",
     OBJECT_DELETE = "storage.object.delete",
     OBJECT_COPY = "storage.object.copy",
+    OBJECT_MOVE = "storage.object.move",
+    OBJECT_RENAME = "storage.object.rename",
     ZIP_CREATE = "storage.zip.create",
     ZIP_DOWNLOAD = "storage.zip.download",
     ZIP_CANCEL = "storage.zip.cancel",

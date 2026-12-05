@@ -16,6 +16,7 @@ import {
     Users,
     Sparkles,
     LogOut,
+    CalendarClock,
     type LucideIcon,
 } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
@@ -54,6 +55,8 @@ const storageItems: NavItemDef[] = [
     { to: "/storage", label: "Buckets", icon: Database, end: true },
     { to: "/storage/keys", label: "Storage Keys", icon: KeyRound },
 ];
+
+const automationItems: NavItemDef[] = [{ to: "/schedules", label: "Scheduled Tasks", icon: CalendarClock }];
 
 const logItems: NavItemDef[] = [
     { to: "/audit-log", label: "Audit Log", icon: ScrollText },
@@ -130,6 +133,7 @@ export function Sidebar() {
                 <NavSection label="Job Finder" items={jobItems} />
                 <NavSection label="AI Studio" items={studioItems} glow />
                 <NavSection label="Storage" items={storageItems} />
+                <NavSection label="Automation" items={automationItems} />
                 <NavSection label="Logs" items={logItems} />
                 <NavSection label="Docs" items={[{ to: "/docs", label: "API Docs", icon: BookOpen }]} />
             </nav>

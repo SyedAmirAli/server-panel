@@ -1,4 +1,4 @@
-import { BadGatewayException, Injectable, Logger } from "@nestjs/common";
+import { BadGatewayException, BadRequestException, Injectable, Logger } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import {
     CopyObjectCommand,
@@ -221,7 +221,8 @@ export class S3ClientService {
             await this.clientFor(bucket).send(
                 new CopyObjectCommand({
                     Bucket: bucket.bucketName,
-                    CopySource: `${bucket.bucketName}/${encodeURIComponent(sourceKey)}`,
+                    // Encode per segment: the slashes must stay literal path separators.
+                    CopySource: `${bucket.bucketName}/${sourceKey.split("/").map(encodeURIComponent).join("/")}`,
                     Key: destKey,
                 })
             );
@@ -240,6 +241,21 @@ export class S3ClientService {
         } catch (err) {
             this.fail("presign", err);
         }
+    }
+
+    /** Enumerate every object under a prefix (no delimiter), up to `maxObjects`. */
+    async listAllObjects(bucket: Bucket, prefix: string, maxObjects = 100_000): Promise<_Object[]> {
+        const out: _Object[] = [];
+        let token: string | undefined;
+        do {
+            const res = await this.listObjects(bucket, { prefix, continuationToken: token, maxKeys: 1000 });
+            out.push(...res.objects.filter((o) => !!o.Key));
+            token = res.nextToken ?? undefined;
+            if (out.length > maxObjects) {
+                throw new BadRequestException(`Too many objects under "${prefix}" (more than ${maxObjects})`);
+            }
+        } while (token);
+        return out;
     }
 
     /** Fully enumerate a bucket/prefix and sum object count + bytes. */

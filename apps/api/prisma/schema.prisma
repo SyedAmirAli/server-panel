@@ -164,6 +164,7 @@ model Bucket {
   createdAt      DateTime        @default(now())
   updatedAt      DateTime        @updatedAt
   objects        StorageObject[]
+  scheduledTasks ScheduledTask[]
 
   @@index([isActive])
   @@map("buckets")
@@ -821,4 +822,74 @@ model ProfileEducation {
 
   @@index([profileId, sortOrder])
   @@map("profile_educations")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Scheduled tasks (cron jobs created from the admin UI)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A user-defined scheduled job. `type` picks which group of columns applies:
+///   http           — call an API (method/url/headers/query/body/auth)
+///   bucket_cleanup — delete files older than N days under a bucket folder
+model ScheduledTask {
+  id             String    @id @default(cuid())
+  name           String    @db.VarChar(255)
+  description    String?   @db.Text
+  type           String    @db.VarChar(32)
+  isActive       Boolean   @default(true)
+
+  // Schedule: "cron" repeats on cronExpression; "once" fires a single time at runAt.
+  scheduleType   String    @default("cron") @db.VarChar(16)
+  cronExpression String?   @db.VarChar(120)
+  runAt          DateTime?
+  timezone       String    @default("UTC") @db.VarChar(64)
+
+  // http
+  method         String?   @db.VarChar(10)
+  url            String?   @db.Text
+  headers        Json? // Record<string, string>
+  query          Json? // Record<string, string | number | boolean>
+  body           Json? // any JSON value, sent as application/json
+  authType       String    @default("none") @db.VarChar(16) // none | bearer | api_key
+  authHeaderName String?   @db.VarChar(120) // api_key: header to send the key in (default X-API-Key)
+  authValueEnc   String?   @db.Text // AES-256-GCM encrypted token / key
+  timeoutMs      Int       @default(30000)
+
+  // bucket_cleanup
+  bucketId       String?
+  bucket         Bucket?   @relation(fields: [bucketId], references: [id], onDelete: Cascade)
+  prefix         String?   @db.VarChar(1024) // folder (no leading/trailing slash); "" = whole bucket
+  olderThanDays  Int?
+  recursive      Boolean   @default(true) // include sub-folders
+
+  lastRunAt      DateTime?
+  lastStatus     String?   @db.VarChar(16) // success | error
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  runs           ScheduledTaskRun[]
+
+  @@index([isActive])
+  @@index([type])
+  @@index([bucketId])
+  @@map("scheduled_tasks")
+}
+
+/// One execution of a scheduled task, with what was sent and what came back.
+model ScheduledTaskRun {
+  id         String        @id @default(cuid())
+  taskId     String
+  task       ScheduledTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  trigger    String        @db.VarChar(16) // schedule | manual
+  status     String        @db.VarChar(16) // running | success | error
+  startedAt  DateTime      @default(now())
+  finishedAt DateTime?
+  durationMs Int?
+  httpStatus Int?
+  request    Json? // http: { method, url, headers (auth redacted), body }
+  response   Json? // http: { headers, body (truncated) }; cleanup: { scanned, deleted, keys[] }
+  error      String?       @db.Text
+
+  @@index([taskId, startedAt])
+  @@index([startedAt])
+  @@map("scheduled_task_runs")
 }

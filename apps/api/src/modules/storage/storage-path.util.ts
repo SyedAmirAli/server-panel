@@ -1,16 +1,34 @@
 import { extname } from "node:path";
 import slugify from "slugify";
 
-/** Trim/normalize a folder prefix into `a/b/c` form (no leading/trailing slashes, no empty segments). */
+/**
+ * Trim/normalize a folder prefix into `a/b/c` form (no leading/trailing slashes, no empty
+ * or `.`/`..` segments). Segment names are kept verbatim: a prefix addresses folders that
+ * already exist in the bucket (e.g. `product_image`, `My Folder`), so slugifying it would
+ * point at a different, usually empty, path.
+ */
 export function normalizePrefix(prefix?: string | null): string {
     if (!prefix) return "";
-    return prefix
-        .split("/")
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .map((s) => slugify(s, { lower: false, strict: true, remove: /[^\w\s.-]/g }))
-        .filter(Boolean)
-        .join("/");
+    return normalizeKeyPath(prefix);
+}
+
+/**
+ * Clean a user-chosen file name for use as one key segment: verbatim apart from
+ * path separators and control characters, which are replaced/removed.
+ */
+export function sanitizeFileName(name: string): string {
+    return name
+        // eslint-disable-next-line no-control-regex
+        .replace(/[\u0000-\u001f\u007f]/g, "")
+        .replace(/[\\/]+/g, "-")
+        .trim()
+        .replace(/^\.+$/, "");
+}
+
+/** Split a file name into base + extension verbatim ("My Photo.JPG" → { base: "My Photo", ext: ".JPG" }). */
+export function splitFileName(name: string): { base: string; ext: string } {
+    const dot = name.lastIndexOf(".");
+    return dot > 0 ? { base: name.slice(0, dot), ext: name.slice(dot) } : { base: name, ext: "" };
 }
 
 /** Split a filename into a slugified base + lowercased extension (e.g. "My Photo.JPG" → { base: "my-photo", ext: ".jpg" }). */
