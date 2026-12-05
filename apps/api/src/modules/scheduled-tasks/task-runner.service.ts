@@ -48,11 +48,16 @@ export class TaskRunnerService implements OnModuleInit {
 
     /** Runs left "running" by a crash or restart can never finish: close them out. */
     async onModuleInit(): Promise<void> {
-        const res = await this.prisma.scheduledTaskRun.updateMany({
-            where: { status: "running" },
-            data: { status: "error", error: "Interrupted: the server restarted while this run was in progress", finishedAt: new Date() },
-        });
-        if (res.count) this.logger.warn(`Marked ${res.count} interrupted run(s) as failed`);
+        try {
+            const res = await this.prisma.scheduledTaskRun.updateMany({
+                where: { status: "running" },
+                data: { status: "error", error: "Interrupted: the server restarted while this run was in progress", finishedAt: new Date() },
+            });
+            if (res.count) this.logger.warn(`Marked ${res.count} interrupted run(s) as failed`);
+        } catch (err) {
+            // Most likely the migration has not been applied yet; do not keep the API from booting.
+            this.logger.error(`Could not reset interrupted runs (run \`yarn migrate:deploy\`?): ${(err as Error).message}`);
+        }
     }
 
     isRunning(taskId: string): boolean {

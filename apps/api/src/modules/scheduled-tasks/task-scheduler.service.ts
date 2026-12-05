@@ -20,9 +20,14 @@ export class TaskSchedulerService implements OnApplicationBootstrap, OnModuleDes
     ) {}
 
     async onApplicationBootstrap(): Promise<void> {
-        const active = await this.tasks.findActive();
-        for (const task of active) this.register(task);
-        this.logger.log(`Scheduled ${this.jobs.size} of ${active.length} active task(s)`);
+        try {
+            const active = await this.tasks.findActive();
+            for (const task of active) this.register(task);
+            this.logger.log(`Scheduled ${this.jobs.size} of ${active.length} active task(s)`);
+        } catch (err) {
+            // Most likely the migration has not been applied yet; do not keep the API from booting.
+            this.logger.error(`Could not load scheduled tasks (run \`yarn migrate:deploy\`?): ${(err as Error).message}`);
+        }
     }
 
     onModuleDestroy(): void {
