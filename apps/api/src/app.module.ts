@@ -14,6 +14,7 @@ import { JobFinderModule } from "@/modules/job-finder/job-finder.module";
 import { AiStudioModule } from "@/modules/ai-studio/ai-studio.module";
 import { HealthController } from "@/health.controller";
 import { UtilityModule } from './modules/utility/utility.module';
+import { ScheduledTasksModule } from "@/modules/scheduled-tasks/scheduled-tasks.module";
 
 // The monorepo keeps a single .env at the repo root, shared with the web app and
 // with docker. Resolve it from this file's location rather than the cwd, which
@@ -38,6 +39,7 @@ const ROOT_ENV_FILE = join(__dirname, "..", "..", "..", ".env");
     JobFinderModule,
     AiStudioModule,
     UtilityModule,
+    ScheduledTasksModule,
   ],
   controllers: [HealthController],
 })
